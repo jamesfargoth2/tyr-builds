@@ -1,0 +1,44 @@
+name: Refresh TYR guide
+on:
+  schedule:
+    - cron: '19 */3 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/refresh-tyr.yml
+      - automation/refresh.cjs
+permissions:
+  contents: write
+  pages: write
+concurrency:
+  group: tyr-snapshot-update
+  cancel-in-progress: false
+jobs:
+  refresh:
+    if: github.repository == 'jamesfargoth2/tyr-builds' && github.event.repository.private == false && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Read the published guide
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Check official data and validate every build
+        run: node automation/refresh.cjs
+      - name: Save a changed snapshot
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- index.html; then exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- index.html
+          git commit -m "Update TYR builds and tiers for the latest published game data"
+          git push origin HEAD:main
+      - name: Publish any pending revision to GitHub Pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          live=$(gh api "repos/$GITHUB_REPOSITORY/pages/builds/latest" --jq '.commit + " " + .status')
+          if [[ "$live" != "$(git rev-parse HEAD) built" && "$live" != *" building" && "$live" != *" queued" ]]; then
+            gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds" --silent
+          fi
