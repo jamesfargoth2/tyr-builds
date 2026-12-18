@@ -34,8 +34,8 @@ async function download(path,limit){
 }
 const decoder=new TextDecoder('utf-8',{fatal:true}),encoder=new TextEncoder();
 async function latest(){return release(JSON.parse(decoder.decode(await download(root+'generated/asset-manifest.json',1000000))))}
-async function fetchGame(version,ref){
- const [bytes,lic]=await Promise.all([download(root+'generated/runtime.json',16000000),download(root+'LICENSE',50000)]);
+async function fetchGame(version,ref,origin=root){
+ const [bytes,lic]=await Promise.all([download(origin+'generated/runtime.json',16000000),download(origin+'LICENSE',50000)]);
  const sum=await crypto.subtle.digest('SHA-256',encoder.encode(decoder.decode(lic).replace(/\r/g,'').trim()));
  assert(Array.from(new Uint8Array(sum),n=>n.toString(16).padStart(2,'0')).join('')===ref.license,'Publisher license changed');
  const data=JSON.parse(decoder.decode(bytes));
@@ -267,6 +267,200 @@ function basicCheck(g,ref){
  }
  return {vehicles,roster,talents,trees};
 }
+// Store only the latest comparison inputs and a compact journal of changes.
+// Stable game IDs keep name, capitalization and encoding changes out of kit diffs.
+const tracked={
+ MaxHealth:'Health', ShellDamage:'Shell damage', ShellPenetration:'Penetration', ReloadTime:'Reload',
+ ClipSize:'Clip size', IntraClipReloadTime:'Time between shots', MaxSpeed:'Top speed',
+ AbilityCost:'Ability cost',AbilityCooldown:'Ability cooldown',AbilityDuration:'Ability duration',
+ ShellVelocity:'Shell velocity',CamoPercentage:'Camouflage',BaseDispersionPenalty:'Base dispersion',
+ GunMaxDepression:'Gun depression',GunMaxElevation:'Gun elevation',Mass:'Mass',MaxReverseSpeed:'Reverse speed',
+ VisionRadius:'Vision radius', DetectionRadius:'Detection radius', AccelerationTime:'Acceleration time',
+ TurretTraverseSpeed:'Turret traverse', HullTraverseSpeed:'Hull traverse', ShellSwapTime:'Shell swap time',
+ MaxAbilityResource:'Max energy',InitialAbilityResource:'Starting energy',AbilityWindUpTime:'Ability windup',
+ AbilityWindDownTime:'Ability recovery', AltAmmoCountOne:'Base secondary rounds',AltAmmoCountTwo:'Base tertiary rounds'
+};
+const units={MaxSpeed:' km/h',MaxReverseSpeed:' km/h',MaxHealth:' HP',ShellPenetration:' mm',ReloadTime:' s',IntraClipReloadTime:' s',AbilityCooldown:' s',AbilityDuration:' s',GunMaxDepression:'°',GunMaxElevation:'°',AccelerationTime:' s',ShellSwapTime:' s',AbilityWindUpTime:' s',AbilityWindDownTime:' s'};
+function capture(game,out,meta,trees,talents,gear){
+ const lookup=(arr,key)=>Object.fromEntries(arr.map(c=>[c.id,{name:key(c),v:c.modifiers||c.pointValues,secondary:c.canLoadSecondary}]));
+ const items=lookup(gear,display),shells=lookup(game.ammo.filter(a=>a.selectable),a=>clean(a.displayName));
+ const roster=out.tanks.map(t=>{
+  const {stats,score,load}=meta[t.id];
+  const state={id:t.id,name:t.name,rank:t.rank,tier:t.tier,best:t.best,score,load,
+   stats:Object.fromEntries(Object.keys(tracked).filter(k=>Number.isFinite(stats[k])).map(k=>[k,stats[k]])),
+   tree:trees.get(t.id).version,keys:Object.fromEntries(t.styles[0].nodes.filter(n=>n.key).map(n=>[n.id,[n.name,n.effect]])),
+   builds:t.styles.map(s=>({role:s.role,gear:s.comp.map(n=>out.mods[n].id),ammo:s.ammo.map(n=>out.ammo[n].id),start:s.start,
+    tech:Object.fromEntries(s.nodes.filter(n=>n.p).map(n=>[n.id,[n.name,n.p,n.key,talents.get(n.id).pointValues[n.p-1]??null,n.effect]]))}))};
+  return state;
+ });
+ return {roster,items,shells};
+}
+const together=names=>names.length<2?names[0]:names.slice(0,-1).join(', ')+' and '+names.at(-1);
+const equalValues=(a,b)=>Array.isArray(a)?eq(a,b):a&&b&&new Set([...Object.keys(a),...Object.keys(b)]).size===Object.keys(a).length&&Object.keys(a).every(k=>a[k]===b[k]);
+function buildDiff(before,after,a,b,i){
+ const x=a?.builds[i],y=b.builds[i],diff=[],why=new Set();
+ const add=(k,old,val,kind='edit')=>diff.push([k,String(old),String(val),kind]);
+ const reason=s=>why.add(s);
+ const prior=x?.tech||{},next=y.tech;
+ const key=q=>Object.values(q).find(n=>n[2])?.[0];
+ if(!x){
+  add('Components','—',y.gear.map(id=>after.items[id].name).join(' · '));
+  add('Ammunition','—',y.ammo.map((id,j)=>after.shells[id].name+' × '+y.start[j]).join(' · '));
+  add('Keystone','—',key(next));
+  add('Tech points','—',Object.values(next).filter(n=>!n[2]).map(n=>n[0]+' × '+n[1]).join(' · '));
+ }else{
+  const changes=(kind,ids,oldIds,label)=>{
+   const old=before[kind],now=after[kind],ammo=kind==='shells';
+   const added=ammo?ids:ids.filter(id=>!oldIds.includes(id));
+   const lost=ammo?oldIds:oldIds.filter(id=>!ids.includes(id));
+   added.forEach((id,j)=>{
+    const prev=lost[j];if(id===prev)return;
+    const name=now[id].name,from=old[prev].name;
+    add(ammo?(j?'Tertiary ammo':'Secondary ammo'):label,from,name);
+    if(!now[prev])reason(from+' left the available '+(ammo?'ammo':'component')+' pool.');
+    else if(ammo&&!j&&!now[prev].secondary)reason(from+' can no longer go in the secondary slot.');
+    if(!old[id])reason(name+' became available and fits this playstyle.');
+    else if(!equalValues(old[id].v,now[id].v)||now[prev]&&!equalValues(old[prev].v,now[prev].v))
+     reason('Updated '+label.toLowerCase()+' values favor '+name+' for this role.');
+    else if(now[prev]&&(!ammo||j||now[prev].secondary))reason(name+' scored higher for this role among the available options.');
+   });
+   for(const id of ids.filter(id=>oldIds.includes(id))){
+    if(equalValues(old[id].v,now[id].v))continue;
+    const p=old[id].v,q=now[id].v,name=now[id].name;
+    if(ammo)for(const k of new Set([...Object.keys(p),...Object.keys(q)])){
+     if(p[k]!==q[k])add(name+' · '+k,p[k]??'—',q[k]??'—','tune');
+    }else add(name+' · effect value',p.map(number).join(' / '),q.map(number).join(' / '),'tune');
+   }
+  };
+  changes('items',y.gear,x.gear,'Component');
+  changes('shells',y.ammo,x.ammo,'Ammo');
+  for(const [j,qty] of y.start.entries())if(qty!==x.start[j]){
+   add(j?'Tertiary rounds':'Secondary rounds',x.start[j],qty,'tune');
+   reason('Starting ammunition reflects base reserves, components and tech bonuses.');
+  }
+  if(key(prior)!==key(next)){
+   add('Keystone',key(prior),key(next));
+   for(const id of Object.keys(b.keys)){
+    const p=a.keys[id],q=b.keys[id];
+    if(p&&p[1]!==q[1]&&p[0]===q[0]&&!/\bvalue\b/i.test(p[1]+q[1]))add(q[0],p[1],q[1],'tune');
+   }
+   reason(key(next)+' won the keystone comparison for this playstyle.');
+  }
+  for(const id of new Set([...Object.keys(prior),...Object.keys(next)])){
+   const p=prior[id],q=next[id];
+   if(p?.[1]!==q?.[1]||p?.[0]!==q?.[0]){
+    if(!(p?.[2]||q?.[2])){
+     const renamed=p&&q&&p[0]!==q[0];
+     add(renamed?'Talent':(q||p)[0]+' · points',renamed?p[0]+' × '+p[1]:p?.[1]||0,renamed?q[0]+' × '+q[1]:q?.[1]||0);
+    }
+    if(!(p?.[2]||q?.[2]))reason(a.tree!==b.tree?'The guide reallocated the 31 points to fit the revised tree.':'The allocation balances talent values, prerequisites and the 31-point limit for this role.');
+   }else if(p[3]!==q[3]){
+    const detail=p[4]!==q[4]&&!/\bvalue\b/i.test(p[4]+q[4]);
+    add(q[0]+(detail?'':' · effect value'),detail?p[4]:p[3],detail?q[4]:q[3],'tune');
+   }
+  }
+  if(diff.some(d=>d[3]==='tune')&&!why.size)reason('The equipment and point choices stayed the same. Their effects changed.');
+ }
+ const best=b.best===i,switched=!!a&&a.best!==b.best&&[a.best,b.best].includes(i);
+ if(switched)add('Recommendation',a.best===i?'Best pick':'Alternative',best?'Best pick':'Alternative','pick');
+ if(!diff.length)return null;
+ return {i,role:y.role,best,diff,why:[...why].join(' ')};
+}
+function report(before,after){
+ const prev=new Map(before.roster.map(t=>[t.id,t])),now=new Map(after.roster.map(t=>[t.id,t]));
+ const rows=[];
+ for(const id of new Set([...now.keys(),...prev.keys()])){
+  const a=prev.get(id),b=now.get(id);
+  const pos=t=>t?[t.tier,t.rank]:null;
+  const row={id,name:(b||a).name,was:pos(a),is:pos(b),builds:[],stats:[],why:''};rows.push(row);
+  if(!b){row.why=a.name+' left the playable roster in this export.';continue}
+  row.builds=b.builds.map((s,i)=>buildDiff(before,after,a,b,i)).filter(Boolean);
+  const best=b.builds[b.best].role;row.pick=best;
+  if(!a){
+   row.why=b.name+' joined the roster with three builds. '+best+' is the recommended pick.';
+   continue;
+  }
+  if(a.name!==b.name)row.rename=a.name;
+  const stats=Object.keys(tracked).filter(k=>Number.isFinite(a.stats[k])&&Number.isFinite(b.stats[k])&&a.stats[k]!==b.stats[k]);
+  const val=(s,k)=>number(s[k])+(units[k]||'');
+  row.stats=stats.map(k=>[tracked[k],val(a.stats,k),val(b.stats,k)]);
+  const delta=a.rank-b.rank,tier=a.tier!==b.tier;
+  const gained=[],lost=[];
+  for(const t of after.roster){
+   if(t.id===id)continue;
+   const old=prev.get(t.id);
+   if(!old){if(t.rank<b.rank)lost.push(t.name+' (new)');continue}
+   if(old.rank<a.rank&&t.rank>b.rank)gained.push(t.name);
+   else if(old.rank>a.rank&&t.rank<b.rank)lost.push(t.name);
+  }
+  for(const t of before.roster)if(!now.has(t.id)&&t.rank<a.rank)gained.push(t.name+' (removed)');
+  const scoreDiff=b.score-a.score,loadDiff=b.load-a.load;
+  const same=Math.abs(scoreDiff)<1e-7;
+  const explain=[];
+  const weights=compareStats(b.stats,a.stats).filter(q=>Math.abs(q.diff)>.0000001);
+  const drivers=weights.map(q=>({label:q.label,diff:36*q.diff}));
+  if(Math.abs(loadDiff)>1e-7)drivers.push({label:'recommended build',diff:loadDiff});
+  drivers.sort((x,y)=>Math.abs(y.diff)-Math.abs(x.diff));
+  const sources={'sustained fire':['ReloadTime','ShellDamage','IntraClipReloadTime','ClipSize'],'burst damage':['ShellDamage','ClipSize'],penetration:['ShellPenetration'],health:['MaxHealth'],mobility:['MaxSpeed'],'ability cost':['AbilityCost'],cooldown:['AbilityCooldown'],camouflage:['CamoPercentage'],accuracy:['BaseDispersionPenalty'],'shell speed':['ShellVelocity']};
+  if(a.best!==b.best){
+   row.oldPick=a.builds[a.best].role;
+   explain.push(best+' overtook '+row.oldPick+' on the guide’s weighted build score.');
+  }
+  if(!same&&drivers.length){
+   const hit=drivers.find(q=>q.diff*scoreDiff>0)||drivers[0];
+   const k=sources[hit.label]?.find(k=>stats.includes(k));
+   if(k){
+    const v=tracked[k]+' '+(b.stats[k]>a.stats[k]?'rose':'fell')+' from '+val(a.stats,k)+' to '+val(b.stats,k);
+    explain.push(v+', '+(hit.diff>0?'improving':'lowering')+' the '+hit.label+' score.');
+   }else{
+    const selected=row.builds.find(x=>x.best);
+    const swap=selected?.diff.find(d=>d[3]==='edit'&&['Secondary ammo','Tertiary ammo','Keystone','Component'].includes(d[0]));
+    const item=selected?.diff.find(d=>d[3]==='tune')||selected?.diff.find(d=>d[3]==='edit');
+    const change=swap?' with '+swap[2]+' replacing '+swap[1]:item?' after the '+item[0].split(' · ')[0].toLowerCase()+' change':' under the new balance values';
+    explain.push('The '+best+' build scored '+(hit.diff>0?'higher':'lower')+change+'.');
+   }
+  }
+  if(!same&&drivers.length&&drivers[0].label==='recommended build'&&weights.length){
+   const p=weights[0],k=sources[p.label]?.find(k=>stats.includes(k));
+   if(k)explain.push(tracked[k]+' also '+(b.stats[k]>a.stats[k]?'rose':'fell')+' from '+val(a.stats,k)+' to '+val(b.stats,k)+'.');
+  }
+  if(delta){
+   const crossed=delta>0?gained:lost;
+   const few=crossed.length>3?crossed.slice(0,3).join(', ')+' and '+(crossed.length-3)+' more':together(crossed);
+   if(delta<0&&lost.length===1&&lost[0].endsWith(' (new)'))explain.push(lost[0].slice(0,-6)+' entered above '+b.name+'.');
+   else if(crossed.length)explain.push(delta>0?b.name+' moved ahead of '+few+'.':few+' moved ahead of '+b.name+'.');
+   if(same){
+    const rival=after.roster.find(t=>crossed.includes(t.name)&&prev.has(t.id)&&Math.abs(t.score-prev.get(t.id).score)>.0001);
+    if(rival){
+     const old=prev.get(rival.id),gain=rival.score>old.score;
+     const factors=compareStats(rival.stats,old.stats),d=factors.find(x=>x.diff*(rival.score-old.score)>0)||factors[0];
+     const cause=(rival.load-old.load)*(rival.score-old.score)>0&&Math.abs(rival.load-old.load)>Math.abs(36*d.diff)?'recommended build':d.label;
+     explain.push(b.name+' held steady while '+rival.name+'’s '+cause+' score '+(gain?'rose.':'fell.'));
+    }else explain.push(b.name+'’s own score held steady.');
+   }
+  }
+  if(tier&&before.roster.length!==after.roster.length){
+   const atRank=before.roster.find(t=>t.rank===b.rank);
+   if(atRank&&atRank.tier!==b.tier)explain.push('The roster changed from '+before.roster.length+' to '+after.roster.length+' tanks, shifting the tier cutoff.');
+  }
+  if(!delta&&!tier&&row.builds.length&&!drivers.length)explain.push(row.builds.map(x=>x.role).join(' / ')+' changed.'+' The recommended build kept its score.');
+  if(!delta&&!tier&&row.stats.length&&!drivers.length&&!row.builds.length)explain.push('These stat changes fall outside the ranking formula.');
+  if(row.rename)explain.push(a.name+' is now called '+b.name+'.');
+  if(!explain.length)explain.push('No tracked changes for this tank.');
+  row.why=explain.join(' ');
+  if(drivers.length)row.factors=drivers.map(q=>[q.label,Math.round(10000*q.diff)/10000]);
+ }
+ return rows;
+}
+function logRelease(db,output,current){
+ const h=db.journal;
+ assert(h&&h.state&&eq(h.latest,db.release),'Missing history baseline');
+ if(eq(output.release,db.release)){output.journal=h;return}
+ assert(later(output.release,db.release),'Out-of-order snapshot');
+ const entry={from:db.release,to:output.release,rows:report(h.state,current)};
+ output.journal={latest:output.release,state:current,entries:[...h.entries,entry]};
+}
+
 async function build(g,db,getArt=png){
  const ref=db.reference,version=release(g.metadata);
  const {roster,talents,trees,vehicles}=basicCheck(g,ref);
@@ -368,7 +562,7 @@ async function build(g,db,getArt=png){
   const score=seed?21-seed.rank+36*(delta.reduce((a,b)=>a+b.diff,0)+match.loadout+match.favor-.043):10.5+36*(mean(Object.values(ref.tanks).map(b=>compareStats(s,b.stats).reduce((a,d)=>a+d.diff,0))))+match.loadout;
   const rationale=win.comp.map(c=>output.mods[c].text);
   t.why=applied?win.role+' pairs '+win.comp[0]+' with '+match.key.name+'. '+rationale[0]+' '+match.key.effect:seed.why;
-  meta[t.id]={score:num(score),seed,delta,applied,key:match.key,stats:s};
+  meta[t.id]={score:num(score),load:seed?36*(match.loadout+match.favor-.043):match.loadout,seed,delta,applied,key:match.key,stats:s};
   output.tanks.push(t);
  }
  output.tanks.sort((a,b)=>meta[b.id].score-meta[a.id].score||a.id.localeCompare(b.id));
@@ -391,9 +585,38 @@ async function build(g,db,getArt=png){
  output.tanks.sort((a,b)=>a.name.localeCompare(b.name,'en'));
  let at=0;
  await Promise.all(Array.from({length:4},async()=>{while(at<waiting.length)await waiting[at++]()}));
+ logRelease(db,output,capture(g,output,meta,trees,talents,gear));
  return output;
 }
-return {release,later,latest,fetchGame,build,valid};
+// Pin missed exports by commit. Download data only, never publisher code.
+async function catchUp(db,latest){
+ const url='https://api.github.com/repos/StokeGames/GameData/commits?path=generated/runtime.json&per_page=100';
+ const changes=JSON.parse(decoder.decode(await download(url,8000000)));
+ assert(Array.isArray(changes)&&changes.length,'Invalid release list');
+ const initial=db;
+ const known=db.release;
+ const seen=new Set(),queue=[];
+ const start=Date.parse(known.stamp);
+ for(const rev of changes){
+  if(!/^[a-f0-9]{40}$/.test(rev.sha)||seen.has(rev.sha))continue;
+  seen.add(rev.sha);
+  const date=Date.parse(rev.commit.author.date);
+  if(date<start-86400000)break;
+  const base='https://raw.githubusercontent.com/StokeGames/GameData/'+rev.sha+'/';
+  const version=release(JSON.parse(decoder.decode(await download(base+'generated/asset-manifest.json',1000000))));
+  if(!later(version,known))break;
+  if(later(latest,version))queue.push({version,base,sha:rev.sha});
+ }
+ for(const {version,base,sha} of queue.reverse()){
+  if(!later(version,db.release))continue;
+  const game=await fetchGame(version,db.reference,base);
+  db=await build(game,db,async()=> 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=');
+  db.journal.entries.at(-1).source={sha};
+  console.log('Recovered CL',version.cl);
+ }
+ return {...initial,release:db.release,journal:db.journal};
+}
+return {release,later,latest,fetchGame,build,valid,catchUp};
 })();
 
 if(typeof module!=="undefined") module.exports=TyrPatches;
@@ -409,7 +632,16 @@ if(require.main===module)(async()=>{
  const version=await TyrPatches.latest();
  const game=await TyrPatches.fetchGame(version,db.reference);
  if(TyrPatches.later(db.release,version))throw Error('Upstream data is older than the guide');
- const out=await TyrPatches.build(game,db);
+ let startDb=db,partial=false;
+ if(TyrPatches.later(version,db.release)){
+   try{startDb=await TyrPatches.catchUp(db,version)}
+   catch(err){partial=true;console.warn('Could not check for intermediate exports:',err.message)}
+ }
+ const out=await TyrPatches.build(game,startDb);
+ if(partial)out.journal.entries.at(-1).partial=true;
+ if(!out.journal||JSON.stringify(out.journal.latest)!==JSON.stringify(version))throw Error('Bad journal release');
+ console.log('Patch history:',out.journal.entries.length,'comparisons.');
+
  console.log('Validated CL',version.cl,out.tanks.length,'tanks',out.tanks.length*3,'loadouts.');
  if(TyrPatches.later(version,db.release)){
    const result=html.slice(0,start)+JSON.stringify(out).replace(/<\//g,'<\\/')+html.slice(end);
